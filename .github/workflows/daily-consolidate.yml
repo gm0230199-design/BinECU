@@ -1,0 +1,147 @@
+name: Daily Federated Consolidation & OTA Pack Release
+
+on:
+  schedule:
+    - cron: '0 4 * * *' # Every day at 04:00 UTC (24h cycle)
+  workflow_dispatch:
+    inputs:
+      quorum_min:
+        description: 'Minimum distinct nodes quorum (default 2)'
+        required: false
+        default: '2'
+
+permissions:
+  contents: write
+
+jobs:
+  consolidate-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pull verified contributions from Cloudflare KV inbox
+        id: pull
+        env:
+          CF_WORKER_URL: ${{ secrets.CF_WORKER_URL }}
+          CF_ADMIN_TOKEN: ${{ secrets.CF_ADMIN_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.parse
+
+          base = os.environ["CF_WORKER_URL"].rstrip("/")
+          token = os.environ["CF_ADMIN_TOKEN"].strip()
+          os.makedirs("inbox", exist_ok=True)
+          key_map = {}
+          cursor = None
+          idx = 0
+
+          while True:
+              url = f"{base}/v1/admin/inbox?body=1&limit=100"
+              if cursor:
+                  url += "&cursor=" + urllib.parse.quote(cursor)
+              req = urllib.request.Request(url, headers={
+                  "Authorization": f"Bearer {token}",
+                  "User-Agent": "BinECU-DailyConsolidator/7.2.2",
+              })
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+              for it in data.get("items", []):
+                  raw = it.get("payload_raw")
+                  if not raw:
+                      continue
+                  idx += 1
+                  fname = f"contrib_{idx:05d}.json"
+                  with open(os.path.join("inbox", fname), "w", encoding="utf-8") as f:
+                      f.write(raw)
+                  key_map[fname] = it["key"]
+              if data.get("list_complete", True) or not data.get("cursor"):
+                  break
+              cursor = data["cursor"]
+
+          with open("inbox_keys.json", "w", encoding="utf-8") as f:
+              json.dump(key_map, f)
+          print(f"Pulled {idx} contributions from Cloudflare KV.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"count={idx}\n")
+          PY
+
+      - name: Skip when inbox is empty
+        if: steps.pull.outputs.count == '0'
+        run: echo "No pending contributions in Cloudflare KV today. Nothing to consolidate."
+
+      - name: Download current latest.bpack and binols-hub-linux-amd64
+        if: steps.pull.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download --repo "${{ github.repository }}" --pattern "latest.bpack" --pattern "binols-hub-linux-amd64" --dir ./work --clobber
+          chmod +x ./work/binols-hub-linux-amd64
+
+      - name: Run Byzantine Trimmed Mean + Gatekeeper + Ed25519 Signing
+        if: steps.pull.outputs.count != '0'
+        id: consolidate
+        env:
+          BINOLS_SIGNING_PRIVATE_HEX: ${{ secrets.BINOLS_SIGNING_PRIVATE_HEX }}
+          QUORUM_MIN: ${{ inputs.quorum_min || '2' }}
+        run: |
+          ./work/binols-hub-linux-amd64 consolidate-inbox \
+            --base-pack ./work/latest.bpack \
+            --inbox-dir ./inbox \
+            --out ./work/new-latest.bpack \
+            --report ./work/report.json \
+            --quorum-min "${QUORUM_MIN}" \
+            --valid-days 180
+          python3 - <<'PY'
+          import json, os
+          rep = json.load(open("./work/report.json", "r", encoding="utf-8"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"published={'true' if rep.get('published') else 'false'}\n")
+              out.write(f"new_version={rep.get('new_version', 0)}\n")
+              out.write(f"deltas={rep.get('deltas_applied', 0)}\n")
+              out.write(f"added_ecu={rep.get('added_ecu', 0)}\n")
+              out.write(f"added_cs={rep.get('added_checksums', 0)}\n")
+              out.write(f"added_tpl={rep.get('added_templates', 0)}\n")
+          PY
+
+      - name: Publish new signed latest.bpack Release
+        if: steps.consolidate.outputs.published == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mv ./work/new-latest.bpack ./work/latest.bpack
+          TAG="v${{ steps.consolidate.outputs.new_version }}.0.0"
+          gh release create "$TAG" ./work/latest.bpack ./work/binols-hub-linux-amd64 \
+            --repo "${{ github.repository }}" \
+            --title "Binols Compatibility Pack $TAG" \
+            --notes "Automated daily federated consolidation (deltas=${{ steps.consolidate.outputs.deltas }}, ecu=+${{ steps.consolidate.outputs.added_ecu }}, checksums=+${{ steps.consolidate.outputs.added_cs }}, templates=+${{ steps.consolidate.outputs.added_tpl }})."
+
+      - name: Prune consolidated keys from Cloudflare KV
+        if: steps.consolidate.outputs.published == 'true'
+        env:
+          CF_WORKER_URL: ${{ secrets.CF_WORKER_URL }}
+          CF_ADMIN_TOKEN: ${{ secrets.CF_ADMIN_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          rep = json.load(open("./work/report.json", "r", encoding="utf-8"))
+          kmap = json.load(open("inbox_keys.json", "r", encoding="utf-8"))
+          keys = [kmap[f] for f in rep.get("consumed_files", []) if f in kmap]
+          if not keys:
+              print("No keys to prune.")
+              raise SystemExit(0)
+          base = os.environ["CF_WORKER_URL"].rstrip("/")
+          token = os.environ["CF_ADMIN_TOKEN"].strip()
+          for i in range(0, len(keys), 50):
+              batch = keys[i:i+50]
+              body = json.dumps({"keys": batch}).encode("utf-8")
+              req = urllib.request.Request(
+                  f"{base}/v1/admin/inbox",
+                  data=body,
+                  method="DELETE",
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Content-Type": "application/json",
+                      "User-Agent": "BinECU-DailyConsolidator/7.2.2",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  print("Pruned batch:", resp.read().decode("utf-8"))
+          PY
