@@ -26,8 +26,8 @@ jobs:
           python3 - <<'PY'
           import json, os, urllib.request, urllib.parse
 
-          base = os.environ["CF_WORKER_URL"].rstrip("/")
-          token = os.environ["CF_ADMIN_TOKEN"].strip()
+          base = os.environ["CF_WORKER_URL"].lstrip("\ufeff").strip().rstrip("/")
+          token = os.environ["CF_ADMIN_TOKEN"].lstrip("\ufeff").strip()
           os.makedirs("inbox", exist_ok=True)
           key_map = {}
           cursor = None
@@ -127,8 +127,8 @@ jobs:
           if not keys:
               print("No keys to prune.")
               raise SystemExit(0)
-          base = os.environ["CF_WORKER_URL"].rstrip("/")
-          token = os.environ["CF_ADMIN_TOKEN"].strip()
+          base = os.environ["CF_WORKER_URL"].lstrip("\ufeff").strip().rstrip("/")
+          token = os.environ["CF_ADMIN_TOKEN"].lstrip("\ufeff").strip()
           for i in range(0, len(keys), 50):
               batch = keys[i:i+50]
               body = json.dumps({"keys": batch}).encode("utf-8")
