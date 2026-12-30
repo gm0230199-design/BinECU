@@ -9,6 +9,10 @@ on:
         description: 'Minimum distinct nodes quorum (default 2)'
         required: false
         default: '2'
+      merge_scale:
+        description: 'Federated effective delta-W merge damping scale (0..1, default 0.35)'
+        required: false
+        default: '0.35'
 
 permissions:
   contents: write
@@ -39,7 +43,7 @@ jobs:
                   url += "&cursor=" + urllib.parse.quote(cursor)
               req = urllib.request.Request(url, headers={
                   "Authorization": f"Bearer {token}",
-                  "User-Agent": "BinECU-DailyConsolidator/7.2.2",
+                  "User-Agent": "BinECU-DailyConsolidator/7.3.0",
               })
               with urllib.request.urlopen(req, timeout=30) as resp:
                   data = json.loads(resp.read().decode("utf-8"))
@@ -67,27 +71,33 @@ jobs:
         if: steps.pull.outputs.count == '0'
         run: echo "No pending contributions in Cloudflare KV today. Nothing to consolidate."
 
-      - name: Download current latest.bpack and binols-hub-linux-amd64
+      - name: Download current latest.bpack, master_fp32.bnn (optional) and binols-hub-linux-amd64
         if: steps.pull.outputs.count != '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release download --repo "${{ github.repository }}" --pattern "latest.bpack" --pattern "binols-hub-linux-amd64" --dir ./work --clobber
+          gh release download --repo "${{ github.repository }}" --pattern "master_fp32.bnn" --dir ./work --clobber || echo "No prior master_fp32.bnn yet; bootstrapping from latest.bpack"
           chmod +x ./work/binols-hub-linux-amd64
 
-      - name: Run Byzantine Trimmed Mean + Gatekeeper + Ed25519 Signing
+      - name: Run Effective-DeltaW Byzantine Trimmed Mean + 20-Case Gatekeeper + Ed25519 Signing
         if: steps.pull.outputs.count != '0'
         id: consolidate
         env:
           BINOLS_SIGNING_PRIVATE_HEX: ${{ secrets.BINOLS_SIGNING_PRIVATE_HEX }}
           QUORUM_MIN: ${{ inputs.quorum_min || '2' }}
+          MERGE_SCALE: ${{ inputs.merge_scale || '0.35' }}
         run: |
           ./work/binols-hub-linux-amd64 consolidate-inbox \
             --base-pack ./work/latest.bpack \
+            --master-fp32 ./work/master_fp32.bnn \
             --inbox-dir ./inbox \
             --out ./work/new-latest.bpack \
             --report ./work/report.json \
             --quorum-min "${QUORUM_MIN}" \
+            --merge-scale "${MERGE_SCALE}" \
+            --min-cosine 0.10 \
+            --base-window 1 \
             --valid-days 180
           python3 - <<'PY'
           import json, os
@@ -96,6 +106,8 @@ jobs:
               out.write(f"published={'true' if rep.get('published') else 'false'}\n")
               out.write(f"new_version={rep.get('new_version', 0)}\n")
               out.write(f"deltas={rep.get('deltas_applied', 0)}\n")
+              out.write(f"rej_cos={rep.get('rejected_cosine', 0)}\n")
+              out.write(f"fp32={'true' if rep.get('master_fp32_used') else 'false'}\n")
               out.write(f"added_ecu={rep.get('added_ecu', 0)}\n")
               out.write(f"added_cs={rep.get('added_checksums', 0)}\n")
               out.write(f"added_tpl={rep.get('added_templates', 0)}\n")
@@ -108,10 +120,14 @@ jobs:
         run: |
           mv ./work/new-latest.bpack ./work/latest.bpack
           TAG="v${{ steps.consolidate.outputs.new_version }}.0.0"
-          gh release create "$TAG" ./work/latest.bpack ./work/binols-hub-linux-amd64 \
+          ASSETS=(./work/latest.bpack ./work/binols-hub-linux-amd64)
+          if [ -f ./work/master_fp32.bnn ]; then
+            ASSETS+=(./work/master_fp32.bnn)
+          fi
+          gh release create "$TAG" "${ASSETS[@]}" \
             --repo "${{ github.repository }}" \
             --title "Binols Compatibility Pack $TAG" \
-            --notes "Automated daily federated consolidation (deltas=${{ steps.consolidate.outputs.deltas }}, ecu=+${{ steps.consolidate.outputs.added_ecu }}, checksums=+${{ steps.consolidate.outputs.added_cs }}, templates=+${{ steps.consolidate.outputs.added_tpl }})."
+            --notes "Automated daily federated consolidation (deltas=${{ steps.consolidate.outputs.deltas }}, rej_cos=${{ steps.consolidate.outputs.rej_cos }}, master_fp32=${{ steps.consolidate.outputs.fp32 }}, ecu=+${{ steps.consolidate.outputs.added_ecu }}, checksums=+${{ steps.consolidate.outputs.added_cs }}, templates=+${{ steps.consolidate.outputs.added_tpl }})."
 
       - name: Prune consolidated keys from Cloudflare KV
         if: steps.consolidate.outputs.published == 'true'
@@ -139,7 +155,7 @@ jobs:
                   headers={
                       "Authorization": f"Bearer {token}",
                       "Content-Type": "application/json",
-                      "User-Agent": "BinECU-DailyConsolidator/7.2.2",
+                      "User-Agent": "BinECU-DailyConsolidator/7.3.0",
                   },
               )
               with urllib.request.urlopen(req, timeout=30) as resp:
